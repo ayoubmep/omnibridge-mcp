@@ -58,3 +58,10 @@ run them in the application yet. Expect small fixes on first contact.
 - **Blender, found on first contact:** `omnibridge install blender` needs Blender's
   settings folder, which a freshly unpacked Blender does not have until it has been
   started once. On a first start the splash screen covers the viewport screenshot.
+- **Rhino, reported by a user (Rhino 8.14):** up to commit `30cd218` every `exec` and `screenshot`
+  timed out while `ping` worked, because the bridge passed a trailing `None` to
+  `RhinoApp.InvokeOnUiThread` and the queued call failed silently on the UI thread.
+  Fixed. If you hit this on an older bridge, restart Rhino after updating: reloading
+  the fixed script in the same session did not help in the report.
+- **SketchUp, reported by a user (SketchUp 2024):** the bridge only starts listening
+  once the Welcome window is closed and a model is open.

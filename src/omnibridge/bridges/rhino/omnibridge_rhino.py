@@ -57,7 +57,10 @@ def start():
     holder = {}
 
     def wake():
-        Rhino.RhinoApp.InvokeOnUiThread(System.Action(holder["bridge"].pump), None)
+        # No trailing args: pythonnet turns a trailing None into object[]{null},
+        # and DynamicInvoke on a zero-arg Action then throws
+        # TargetParameterCountException on the UI thread, so pump() never runs.
+        Rhino.RhinoApp.InvokeOnUiThread(System.Action(holder["bridge"].pump))
 
     bridge = core.Bridge(
         "rhino", PORT,
