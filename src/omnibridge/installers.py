@@ -1,12 +1,20 @@
-"""Put each app's bridge where the app loads it from. Windows paths; every
-function only touches folders that belong to the bridge (plus one marked block
-in Maya's userSetup.py)."""
+"""Put each app's bridge where the app loads it from, and register it so the app
+loads it with no manual step. Windows paths; every function only touches folders
+that belong to the bridge (plus one marked block in Maya's userSetup.py, one line in
+a QGIS profile's settings and pyRevit's own registration commands).
+
+Every step is idempotent: running `omnibridge install <app>` twice changes nothing
+the second time, and each step prints what it did."""
 from __future__ import annotations
 
 import glob
 import json
 import os
+import re
 import shutil
+import subprocess
+import tempfile
+import urllib.request
 from importlib import resources
 from pathlib import Path
 
@@ -71,19 +79,121 @@ def _need(found: list, what: str) -> None:
         raise InstallError(f"{what} was not found on this PC (start the app once, then retry).")
 
 
-# ---------------------------------------------------------------- installers
+# ------------------------------------------------------------ helper commands
+def _run(cmd: list, timeout: float = 600) -> subprocess.CompletedProcess:
+    """Run a program and capture its output. Never raises: a missing program, a
+    timeout or a failure all come back as a non-zero return code."""
+    args = [str(part) for part in cmd]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, creationflags=flags)
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(args, 1, "", str(error))
+
+
+def _program_files() -> list[Path]:
+    seen, out = set(), []
+    for name in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        value = os.environ.get(name)
+        if value and value.lower() not in seen:
+            seen.add(value.lower())
+            out.append(Path(value))
+    return out or [Path("C:/Program Files")]
+
+
+def _tail(proc: subprocess.CompletedProcess) -> str:
+    text = (proc.stderr or proc.stdout or "").strip().splitlines()
+    return text[-1] if text else f"exit code {proc.returncode}"
+
+
+def _marker(text: str, name: str) -> str | None:
+    """Value printed by one of our probe scripts as NAME=value."""
+    for line in (text or "").splitlines():
+        if line.startswith(name + "="):
+            return line[len(name) + 1:].strip()
+    return None
+
+
+# -------------------------------------------------------------------- Blender
+BLENDER_PROBE = ("import bpy; print('OMNIBRIDGE_ADDONS=' + "
+                 "bpy.utils.user_resource('SCRIPTS', path='addons', create=True))")
+BLENDER_ENABLE = ("import addon_utils, bpy; "
+                  "addon_utils.enable('omnibridge', default_set=True, persistent=True); "
+                  "bpy.ops.wm.save_userpref(); "
+                  "print('OMNIBRIDGE_ENABLED=' + str(addon_utils.check('omnibridge')[1]))")
+BLENDER_DISABLE = ("import addon_utils, bpy; "
+                   "addon_utils.disable('omnibridge', default_set=True); "
+                   "bpy.ops.wm.save_userpref(); print('OMNIBRIDGE_DISABLED=True')")
+
+
+def _blender_exes() -> list[Path]:
+    """blender.exe from OMNIBRIDGE_BLENDER, PATH, Program Files and Steam."""
+    candidates = []
+    if os.environ.get("OMNIBRIDGE_BLENDER"):
+        candidates.append(Path(os.environ["OMNIBRIDGE_BLENDER"]))
+    on_path = shutil.which("blender")
+    if on_path:
+        candidates.append(Path(on_path))
+    for base in _program_files():
+        candidates += [Path(p) for p in sorted(
+            glob.glob(str(base / "Blender Foundation" / "Blender*" / "blender.exe")))]
+        candidates.append(base / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe")
+    out, seen = [], set()
+    for exe in candidates:
+        key = os.path.normcase(os.path.abspath(exe))
+        if key not in seen and exe.is_file():
+            seen.add(key)
+            out.append(exe)
+    return out
+
+
 def _blender() -> list[str]:
-    roots = _folders(str(_appdata() / "Blender Foundation" / "Blender" / "*"))
-    _need(roots, "A Blender settings folder")
-    out = []
-    for root in roots:
-        target = root / "scripts" / "addons" / "omnibridge"
+    out: list[str] = []
+    exes = _blender_exes()
+    targets: dict[str, Path] = {}
+    # Every settings folder that exists, plus the one each Blender would create
+    # on its first start (asked from Blender itself, so new versions just work).
+    for root in _folders(str(_appdata() / "Blender Foundation" / "Blender" / "*")):
+        addons = root / "scripts" / "addons"
+        targets[os.path.normcase(str(addons))] = addons
+    for exe in exes:
+        proc = _run([exe, "--background", "--factory-startup", "--python-expr", BLENDER_PROBE],
+                    timeout=180)
+        addons = _marker(proc.stdout, "OMNIBRIDGE_ADDONS")
+        if addons:
+            targets[os.path.normcase(addons)] = Path(addons)
+        else:
+            out.append(f"[blender] could not ask {exe} for its add-on folder: {_tail(proc)}")
+    if not targets:
+        raise InstallError("Blender was not found on this PC. Install it, or set "
+                           "OMNIBRIDGE_BLENDER to the full path of blender.exe, then retry.")
+    for addons in targets.values():
+        target = addons / "omnibridge"
         _copy(_source("blender", "__init__.py"), target / "__init__.py")
         _copy(_source(*CORE), target / "omnibridge_core.py")
-        out.append(f"[blender] installed in {target}")
-    out.append("[blender] now enable it: Edit > Preferences > Add-ons > search 'OmniBridge' > tick.")
-    out.append("[blender] or from a terminal: blender -b --python-expr \"import bpy; "
-               "bpy.ops.preferences.addon_enable(module='omnibridge'); bpy.ops.wm.save_userpref()\"")
+        out.append(f"[blender] add-on files in {target}")
+    if not exes:
+        out.append("[blender] blender.exe was not found, so the add-on could not be switched on "
+                   "for you: Edit > Preferences > Add-ons > search 'OmniBridge' > tick "
+                   "(or set OMNIBRIDGE_BLENDER and run this again).")
+        return out
+    for exe in exes:
+        proc = _run([exe, "--background", "--python-expr", BLENDER_ENABLE], timeout=180)
+        if _marker(proc.stdout, "OMNIBRIDGE_ENABLED") == "True":
+            out.append(f"[blender] add-on enabled and saved in the preferences of {exe}")
+        else:
+            out.append(f"[blender] could not enable the add-on with {exe}: {_tail(proc)}")
+    out.append("[blender] restart Blender if it is open.")
+    return out
+
+
+def _blender_disable() -> list[str]:
+    out = []
+    for exe in _blender_exes():
+        proc = _run([exe, "--background", "--python-expr", BLENDER_DISABLE], timeout=180)
+        if _marker(proc.stdout, "OMNIBRIDGE_DISABLED") == "True":
+            out.append(f"[blender] add-on disabled in the preferences of {exe}")
     return out
 
 
@@ -170,7 +280,8 @@ def _fusion() -> list[str]:
             _copy(_source("fusion", "OmniBridge", name), target / name)
         _copy(_source(*CORE), target / "omnibridge_core.py")
         out.append(f"[fusion] installed in {target}")
-    out.append("[fusion] in Fusion: Utilities > Add-Ins > OmniBridge > Run (once).")
+    out.append("[fusion] restart Fusion: the add-in is marked to run on startup (if it does "
+               "not, Utilities > Add-Ins > OmniBridge > Run once).")
     return out
 
 
@@ -217,8 +328,155 @@ def _qgis() -> list[str]:
             _copy(_source("qgis", "omnibridge", name), target / name)
         _copy(_source(*CORE), target / "omnibridge_core.py")
         out.append(f"[qgis] installed in {target}")
-    out.append("[qgis] in QGIS: Plugins > Manage and Install Plugins > Installed > tick OmniBridge.")
+        ini = _qgis_ini(root)
+        if _ini_set(ini, "PythonPlugins", "omnibridge", "true"):
+            out.append(f"[qgis] plugin enabled in {ini}")
+        else:
+            out.append(f"[qgis] plugin already enabled in {ini}")
+    out.append("[qgis] restart QGIS if it is open (close it first: QGIS rewrites its settings "
+               "when it quits).")
     return out
+
+
+def _qgis_ini(profile: Path) -> Path:
+    """The settings file of a QGIS profile: QGIS/QGIS3.ini (or QGIS4.ini)."""
+    found = sorted((profile / "QGIS").glob("QGIS*.ini"))
+    if found:
+        return found[0]
+    return profile / "QGIS" / f"{profile.parent.parent.name}.ini"
+
+
+def _ini_set(path: Path, section: str, key: str, value: str) -> bool:
+    """Set key=value in [section] of a Qt-style ini file, keeping every other line as it
+    is. Returns False when it was already set."""
+    lines = path.read_text("utf-8", errors="replace").splitlines() if path.exists() else []
+    header = f"[{section}]"
+    entry = f"{key}={value}"
+    try:
+        start = next(i for i, line in enumerate(lines) if line.strip() == header)
+    except StopIteration:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += [header, entry]
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")),
+                   len(lines))
+        for i in range(start + 1, end):
+            if lines[i].split("=", 1)[0].strip() == key:
+                if lines[i].strip() == entry:
+                    return False
+                lines[i] = entry
+                break
+        else:
+            lines.insert(start + 1, entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", "utf-8")
+    return True
+
+
+def _ini_remove(path: Path, section: str, key: str) -> bool:
+    if not path.exists():
+        return False
+    lines = path.read_text("utf-8", errors="replace").splitlines()
+    inside, kept, removed = False, [], False
+    for line in lines:
+        if line.startswith("["):
+            inside = line.strip() == f"[{section}]"
+        elif inside and line.split("=", 1)[0].strip() == key:
+            removed = True
+            continue
+        kept.append(line)
+    if removed:
+        path.write_text("\n".join(kept) + "\n", "utf-8")
+    return removed
+
+
+# --------------------------------------------------------------- Revit (pyRevit)
+PYREVIT_WINGET = ["winget", "install", "--id", "pyRevit.pyRevit", "-e",
+                  "--accept-source-agreements", "--accept-package-agreements",
+                  "--disable-interactivity"]
+PYREVIT_RELEASES = "https://api.github.com/repos/pyrevitlabs/pyRevit/releases/latest"
+
+
+def _pyrevit_exe() -> Path | None:
+    on_path = shutil.which("pyrevit")
+    if on_path:
+        return Path(on_path)
+    candidates = [base / "pyRevit-Master" / "bin" / "pyrevit.exe"
+                  for base in (*_program_files(), _appdata())]
+    candidates += [base / "pyRevit CLI" / "pyrevit.exe" for base in _program_files()]
+    return next((exe for exe in candidates if exe.is_file()), None)
+
+
+def _pyrevit_from_github(out: list[str]) -> None:
+    """Fallback when winget is missing or failed: the signed per-user installer from
+    the latest pyRevit release, checked for a valid Authenticode signature first."""
+    try:
+        request = urllib.request.Request(PYREVIT_RELEASES,
+                                         headers={"User-Agent": "omnibridge-installer"})
+        with urllib.request.urlopen(request, timeout=60) as reply:
+            release = json.load(reply)
+    except Exception as error:  # network, proxy, rate limit
+        out.append(f"[revit] could not read the latest pyRevit release: {error}")
+        return
+    assets = [a for a in release.get("assets", [])
+              if re.fullmatch(r"pyRevit_[\d.+]+_signed\.exe", a.get("name", ""))]
+    if not assets:
+        out.append("[revit] the latest pyRevit release has no signed installer to download")
+        return
+    asset = assets[0]
+    folder = Path(tempfile.mkdtemp(prefix="omnibridge-pyrevit-"))
+    setup = folder / asset["name"]
+    try:
+        out.append(f"[revit] downloading {asset['name']} from github.com/pyrevitlabs/pyRevit")
+        urllib.request.urlretrieve(asset["browser_download_url"], setup)
+        check = _run(["powershell", "-NoProfile", "-Command",
+                      f"(Get-AuthenticodeSignature -LiteralPath '{setup}').Status"], timeout=60)
+        if check.stdout.strip() != "Valid":
+            out.append(f"[revit] the downloaded installer's signature is not valid "
+                       f"({check.stdout.strip() or _tail(check)}); not running it")
+            return
+        proc = _run([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
+                    timeout=900)
+        if proc.returncode == 0:
+            out.append(f"[revit] installed pyRevit {release.get('tag_name', '')}".rstrip())
+        else:
+            out.append(f"[revit] the pyRevit installer failed: {_tail(proc)}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _ensure_pyrevit(out: list[str]) -> Path:
+    exe = _pyrevit_exe()
+    if exe:
+        out.append(f"[revit] pyRevit found: {exe}")
+        return exe
+    out.append("[revit] pyRevit is not installed: installing it (this takes a minute)")
+    if shutil.which("winget"):
+        proc = _run(PYREVIT_WINGET, timeout=900)
+        if proc.returncode == 0:
+            out.append("[revit] installed pyRevit with winget")
+        else:
+            out.append(f"[revit] winget could not install pyRevit: {_tail(proc)}")
+    exe = _pyrevit_exe()
+    if not exe:
+        _pyrevit_from_github(out)
+        exe = _pyrevit_exe()
+    if not exe:
+        raise InstallError("pyRevit could not be installed automatically. Install it from "
+                           "https://github.com/pyrevitlabs/pyRevit/releases, then run "
+                           "`omnibridge install revit` again.")
+    out.append(f"[revit] pyRevit found: {exe}")
+    return exe
+
+
+def _years(text: str, pattern: str) -> set[str]:
+    return set(re.findall(pattern, text or "", flags=re.MULTILINE))
+
+
+def _same_path(a: str, b: Path) -> bool:
+    return os.path.normcase(os.path.normpath(a.strip().strip('"'))) == \
+        os.path.normcase(os.path.normpath(str(b)))
 
 
 def _revit() -> list[str]:
@@ -226,12 +484,63 @@ def _revit() -> list[str]:
     extension = folder / "OmniBridge.extension"
     _copy(_source("revit", "OmniBridge.extension", "startup.py"), extension / "startup.py")
     _copy(_source(*CORE), extension / "lib" / "omnibridge_core.py")
-    return [
-        f"[revit] pyRevit extension written to {extension}",
-        "[revit] register that folder with pyRevit, turn Routes on, then reload pyRevit:",
-        f'        pyrevit extensions paths add "{folder}"',
-        "        pyRevit tab > Settings > Routes > enable the Routes server",
-    ]
+    out = [f"[revit] pyRevit extension written to {extension}"]
+    exe = _ensure_pyrevit(out)
+
+    # 1. pyRevit loads into every installed Revit version.
+    installed = _years(_run([exe, "revits", "--installed"], timeout=120).stdout,
+                       r"^\s*(\d{4})\b")
+    attached = _years(_run([exe, "attached"], timeout=120).stdout, r'Product:\s*"(\d{4})')
+    if not installed:
+        out.append("[revit] no installed Revit was found by pyRevit; pyRevit will attach to it "
+                   "once Revit is installed (run this command again then)")
+    elif installed <= attached:
+        out.append(f"[revit] pyRevit already attached to Revit {', '.join(sorted(attached))}")
+    else:
+        proc = _run([exe, "attach", "master", "default", "--installed"], timeout=300)
+        if proc.returncode == 0:
+            out.append(f"[revit] pyRevit attached to Revit "
+                       f"{', '.join(sorted(installed - attached))}")
+        else:
+            out.append(f"[revit] pyRevit could not attach to Revit "
+                       f"{', '.join(sorted(installed - attached))}: {_tail(proc)}")
+
+    # 2. pyRevit knows where the OmniBridge extension is.
+    paths = _run([exe, "extensions", "paths"], timeout=120).stdout or ""
+    if any(_same_path(line, folder) for line in paths.splitlines()):
+        out.append(f"[revit] extension folder already registered with pyRevit: {folder}")
+    else:
+        proc = _run([exe, "extensions", "paths", "add", folder], timeout=120)
+        if proc.returncode != 0:
+            raise InstallError(f"pyRevit could not register {folder}: {_tail(proc)}")
+        out.append(f"[revit] extension folder registered with pyRevit: {folder}")
+
+    # 3. The Routes server, which the extension's endpoints run on, is on.
+    status = _run([exe, "configs", "routes"], timeout=120).stdout or ""
+    if "enabled" in status.lower() and "disabled" not in status.lower():
+        out.append("[revit] pyRevit Routes server already enabled")
+    else:
+        proc = _run([exe, "configs", "routes", "enable"], timeout=120)
+        if proc.returncode != 0:
+            raise InstallError(f"pyRevit could not enable Routes: {_tail(proc)}")
+        out.append("[revit] pyRevit Routes server enabled")
+    out.append("[revit] restart Revit if it is open (or pyRevit tab > Reload).")
+    return out
+
+
+def _revit_unregister() -> list[str]:
+    folder = adapters.home() / "pyrevit"
+    exe = _pyrevit_exe()
+    if not exe:
+        return []
+    paths = _run([exe, "extensions", "paths"], timeout=120).stdout or ""
+    if not any(_same_path(line, folder) for line in paths.splitlines()):
+        return []
+    proc = _run([exe, "extensions", "paths", "forget", folder], timeout=120)
+    if proc.returncode == 0:
+        return [f"[revit] extension folder forgotten by pyRevit: {folder} "
+                "(pyRevit itself stays installed)"]
+    return [f"[revit] pyRevit could not forget {folder}: {_tail(proc)}"]
 
 
 _INSTALLERS = {
@@ -285,6 +594,17 @@ def uninstall(app_id: str) -> list[str]:
     roots = {"APPDATA": _appdata(), "LOCALAPPDATA": _localappdata(),
              "DOCUMENTS": _documents(), "HOME": adapters.home()}
     out = []
+    # Unregister first, while the files are still there.
+    if app.id == "blender" and glob.glob(str(_appdata() / "Blender Foundation" / "Blender" / "*"
+                                              / "scripts" / "addons" / "omnibridge")):
+        out += _blender_disable()
+    if app.id == "revit":
+        out += _revit_unregister()
+    if app.id == "qgis":
+        for profile in (_folders(str(_appdata() / "QGIS" / "QGIS*" / "profiles" / "*"))):
+            ini = _qgis_ini(profile)
+            if _ini_remove(ini, "PythonPlugins", "omnibridge"):
+                out.append(f"[qgis] plugin entry removed from {ini}")
     for root, pattern in _REMOVE.get(app.id, []):
         for path in glob.glob(str(roots[root] / pattern)):
             if os.path.isdir(path):
@@ -301,6 +621,4 @@ def uninstall(app_id: str) -> list[str]:
                 end = text.index(MAYA_END) + len(MAYA_END)
                 setup.write_text(text[:start] + text[end:].lstrip("\n"), "utf-8")
                 out.append("[maya] removed the OmniBridge block from userSetup.py")
-    if app.id == "revit":
-        out.append(f'[revit] also run: pyrevit extensions paths forget "{adapters.home() / "pyrevit"}"')
     return out or [f"[{app.id}] nothing was installed"]

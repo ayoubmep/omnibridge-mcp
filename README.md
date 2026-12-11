@@ -116,9 +116,22 @@ omnibridge install blender
 ```
 
 Use `rhino`, `3dsmax`, `sketchup`, `freecad`, `fusion`, `maya`, `c4d`, `houdini`,
-`qgis`, `revit`, or `all` for every app found on the PC. The command prints the one
-manual step some apps still need (ticking the add-on, pasting a startup line).
-`omnibridge uninstall <app>` removes it again.
+`qgis`, `revit`, or `all` for every app found on the PC. The command does the whole
+setup and prints each step; then restart the app. Running it again changes nothing.
+
+- **Revit:** installs pyRevit if it is missing (winget, or the signed installer from
+  pyRevit's GitHub releases), attaches it to every installed Revit, registers the
+  OmniBridge extension folder and turns on the Routes server.
+- **Blender:** finds `blender.exe` (Program Files, Steam, PATH, or `OMNIBRIDGE_BLENDER`
+  for an unpacked zip), creates the settings folder of a Blender that was never
+  started, copies the add-on and enables it in the saved preferences.
+- **QGIS:** copies the plugin and switches it on in each profile.
+- The others copy their files where the app loads them at startup. Rhino is the one
+  app that still needs a hand: paste the startup line the command prints.
+
+`omnibridge uninstall <app>` removes the files and undoes the registration (it
+disables the Blender add-on, makes pyRevit forget the extension folder); it never
+uninstalls pyRevit itself.
 
 ## Try it
 
