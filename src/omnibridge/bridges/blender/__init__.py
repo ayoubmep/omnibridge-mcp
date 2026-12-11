@@ -1,5 +1,6 @@
 """OmniBridge add-on for Blender. Installed as the add-on folder `omnibridge`
-(this file plus omnibridge_core.py). Enable it in Preferences > Add-ons."""
+(this file plus omnibridge_core.py). `omnibridge install blender` copies and enables
+it; by hand: Preferences > Add-ons > OmniBridge."""
 
 bl_info = {
     "name": "OmniBridge",
@@ -55,6 +56,10 @@ def _info():
 
 def register():
     global _bridge
+    if bpy.app.background:
+        # `blender --background` (used by `omnibridge install blender` to enable the
+        # add-on) has no event loop to run scripts on: open no port there.
+        return
     _bridge = core.Bridge("blender", PORT, namespace={"bpy": bpy}, wrap=_wrap,
                           screenshot=_screenshot, info=_info, log=print)
     _bridge.start()

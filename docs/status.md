@@ -17,7 +17,7 @@ Python SDK 2.3.
 | **Blender 5.2.4** | Add-on installed by `omnibridge install blender` and enabled from the command line; bridge answered on port 47810; built 151 mesh objects (a 75-floor tower, each floor turned 1.2 degrees) in one undo step; changed the 3D view; saved a viewport render and a viewport screenshot. |
 | **Unreal Engine 5.8** | Found the open editor by remote execution; spawned 151 actors (76 slabs and 75 floor volumes, each turned 1.2 degrees) in one editor transaction; moved the viewport camera; captured the window. |
 | Window capture | AutoCAD, SOLIDWORKS, Revit and Unreal windows captured and scaled to PNG. |
-| Installer | `install rhino` wrote its files and printed the startup line; `install blender` reported cleanly that Blender is not on the test PC. |
+| Installer | `install rhino` wrote its files and printed the startup line. `install revit` on a PC already set up with pyRevit 7.1 and Revit 2026 found pyRevit and reported each step (attach, extension path, Routes) as already done. `install blender` with Blender 5.3 copied and enabled the add-on from the command line; Blender then reported it enabled. 15 automated tests fake pyRevit, winget, the GitHub download, Blender and QGIS settings to check each step, idempotence and uninstall. |
 
 ## Written but not yet run in the real app
 
@@ -55,9 +55,12 @@ run them in the application yet. Expect small fixes on first contact.
 - **Archicad, found on first contact:** creating elements on a story that is not the
   one on screen makes Archicad show an "elements created on unseen Stories" dialog. The
   elements are created, but every later command fails until the user clicks Continue.
-- **Blender, found on first contact:** `omnibridge install blender` needs Blender's
-  settings folder, which a freshly unpacked Blender does not have until it has been
-  started once. On a first start the splash screen covers the viewport screenshot.
+- **Blender, found on first contact:** a freshly unpacked Blender has no settings
+  folder until it has been started once. The installer now asks `blender.exe` for the
+  folder and creates it (set `OMNIBRIDGE_BLENDER` for a Blender that is not in Program
+  Files or on PATH). On a first start the splash screen covers the viewport screenshot.
+- **pyRevit install** by `omnibridge install revit` (winget, else the signed GitHub
+  installer) is covered by faked tests only: on the test PC pyRevit was already there.
 - **Rhino, reported by a user (Rhino 8.14):** up to commit `30cd218` every `exec` and `screenshot`
   timed out while `ping` worked, because the bridge passed a trailing `None` to
   `RhinoApp.InvokeOnUiThread` and the queued call failed silently on the UI thread.

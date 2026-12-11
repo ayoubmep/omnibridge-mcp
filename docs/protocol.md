@@ -75,7 +75,9 @@ as connected.
    ```
 2. Add an `App(...)` entry with `kind="socket"` and the same port to `registry.py`.
 3. Add an installer in `installers.py` that copies the shim and `omnibridge_core.py`
-   into the app's auto-load folder.
+   into the app's auto-load folder, and registers it if the app needs that (run the
+   app headless, edit its settings file, or call its CLI through `_run`) so the user
+   has no manual step. Keep each step idempotent and undo it in `uninstall`.
 4. Write `skills/myapp.md`: names, units, five recipes, the traps you hit.
 5. Run `pytest`: the consistency tests check that the port, the app id, the skill and
    the installer all agree.
